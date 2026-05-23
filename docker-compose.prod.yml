@@ -1,0 +1,184 @@
+# Production docker-compose configuration with all services
+
+services:
+  # PostgreSQL database
+  postgres:
+    image: postgres:16-alpine
+    container_name: sentinelml-postgres
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-sentinelml}
+      POSTGRES_USER: ${POSTGRES_USER:-sentinelml}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-sentinelml_password}
+      POSTGRES_INITDB_ARGS: "-c shared_buffers=256MB -c max_connections=200"
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./database/init.sql:/docker-entrypoint-initdb.d/01-init.sql:ro
+      - ./database/migrations/001_initial.sql:/docker-entrypoint-initdb.d/02-migrations.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-sentinelml}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+    networks:
+      - sentinelml-network
+    labels:
+      - "com.sentinelml.service=database"
+
+  # Redis cache and message broker
+  redis:
+    image: redis:7-alpine
+    container_name: sentinelml-redis
+    command: redis-server --maxmemory 512mb --maxmemory-policy allkeys-lru --appendonly yes
+    ports:
+      - "${REDIS_PORT:-6379}:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+    networks:
+      - sentinelml-network
+    labels:
+      - "com.sentinelml.service=cache"
+
+  # FastAPI backend
+  backend:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile.prod
+      args:
+        - BUILDKIT_INLINE_CACHE=1
+    container_name: sentinelml-backend
+    environment:
+      APP_NAME: SentinelML
+      APP_ENV: ${APP_ENV:-production}
+      APP_DEBUG: ${APP_DEBUG:-false}
+      BACKEND_HOST: 0.0.0.0
+      BACKEND_PORT: 8000
+      BACKEND_CORS_ORIGINS: ${BACKEND_CORS_ORIGINS:-http://localhost:3000}
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-sentinelml}:${POSTGRES_PASSWORD:-sentinelml_password}@postgres:5432/${POSTGRES_DB:-sentinelml}
+      JWT_SECRET_KEY: ${JWT_SECRET_KEY:-change-me-in-production}
+      JWT_ALGORITHM: ${JWT_ALGORITHM:-HS256}
+      JWT_EXPIRATION_MINUTES: ${JWT_EXPIRATION_MINUTES:-60}
+      UPLOAD_STORAGE_DIR: /app/storage/uploads
+      PROCESSED_STORAGE_DIR: /app/storage/processed
+      UPLOAD_MAX_BYTES: ${UPLOAD_MAX_BYTES:-26214400}
+      GEMINI_API_KEY: "${GEMINI_API_KEY:-not_configured}"
+      GEMINI_MODEL: ${GEMINI_MODEL:-gemini-1.5-flash}
+      GEMINI_TEMPERATURE: ${GEMINI_TEMPERATURE:-0.4}
+      REDIS_URL: redis://redis:6379/0
+      CELERY_BROKER_URL: redis://redis:6379/0
+      CELERY_RESULT_BACKEND: redis://redis:6379/1
+      AUTOMATION_RETRAIN_CRON: "${AUTOMATION_RETRAIN_CRON:-0 2 * * *}"
+      AUTOMATION_REPORT_CRON: "${AUTOMATION_REPORT_CRON:-0 4 * * *}"
+      AUTOMATION_MONITOR_CRON: "${AUTOMATION_MONITOR_CRON:-*/15 * * * *}"
+      SMTP_HOST: "${SMTP_HOST:-not_configured}"
+      SMTP_PORT: ${SMTP_PORT:-587}
+      SMTP_USERNAME: "${SMTP_USERNAME:-not_configured}"
+      SMTP_PASSWORD: "${SMTP_PASSWORD:-not_configured}"
+      SMTP_FROM_ADDRESS: ${SMTP_FROM_ADDRESS:-alerts@sentinelml.local}
+      ALERT_RECIPIENTS: "${ALERT_RECIPIENTS:-not_configured}"
+    ports:
+      - "${BACKEND_PORT:-8000}:8000"
+    volumes:
+      - app_storage:/app/storage
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+    networks:
+      - sentinelml-network
+    labels:
+      - "com.sentinelml.service=api"
+
+  # Celery worker for background jobs
+  celery-worker:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile.prod
+    container_name: sentinelml-celery-worker
+    command: celery -A app.automation.celery_app worker --loglevel=info --concurrency=4
+    environment:
+      APP_ENV: ${APP_ENV:-production}
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-sentinelml}:${POSTGRES_PASSWORD:-sentinelml_password}@postgres:5432/${POSTGRES_DB:-sentinelml}
+      REDIS_URL: redis://redis:6379/0
+      CELERY_BROKER_URL: redis://redis:6379/0
+      CELERY_RESULT_BACKEND: redis://redis:6379/1
+      SMTP_HOST: ${SMTP_HOST:-}
+      SMTP_PORT: ${SMTP_PORT:-587}
+      SMTP_USERNAME: ${SMTP_USERNAME:-}
+      SMTP_PASSWORD: ${SMTP_PASSWORD:-}
+      SMTP_FROM_ADDRESS: ${SMTP_FROM_ADDRESS:-alerts@sentinelml.local}
+      ALERT_RECIPIENTS: ${ALERT_RECIPIENTS:-}
+    volumes:
+      - app_storage:/app/storage
+    depends_on:
+      - postgres
+      - redis
+    restart: unless-stopped
+    networks:
+      - sentinelml-network
+    labels:
+      - "com.sentinelml.service=worker"
+
+  # Celery Beat scheduler for scheduled tasks
+  celery-beat:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile.prod
+    container_name: sentinelml-celery-beat
+    command: celery -A app.automation.celery_app beat --loglevel=info
+    environment:
+      APP_ENV: ${APP_ENV:-production}
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-sentinelml}:${POSTGRES_PASSWORD:-sentinelml_password}@postgres:5432/${POSTGRES_DB:-sentinelml}
+      REDIS_URL: redis://redis:6379/0
+      CELERY_BROKER_URL: redis://redis:6379/0
+      CELERY_RESULT_BACKEND: redis://redis:6379/1
+    volumes:
+      - app_storage:/app/storage
+    depends_on:
+      - postgres
+      - redis
+    restart: unless-stopped
+    networks:
+      - sentinelml-network
+    labels:
+      - "com.sentinelml.service=scheduler"
+
+  # Nginx reverse proxy and frontend
+  frontend:
+    build:
+      context: .
+      dockerfile: frontend/Dockerfile.prod
+    container_name: sentinelml-frontend
+    environment:
+      - VITE_API_BASE_URL=/api/v1
+    ports:
+      - "${FRONTEND_PORT:-80}:80"
+    depends_on:
+      - backend
+    restart: unless-stopped
+    networks:
+      - sentinelml-network
+    labels:
+      - "com.sentinelml.service=frontend"
+
+volumes:
+  postgres_data:
+    driver: local
+  redis_data:
+    driver: local
+  app_storage:
+    driver: local
+
+networks:
+  sentinelml-network:
+    driver: bridge

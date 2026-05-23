@@ -1,0 +1,38 @@
+# Ignore these files/directories in Docker build
+
+# Frontend/Build artifacts
+node_modules/
+dist/
+build/
+.next/
+.cache/
+*.log
+
+# Development files
+.env.local
+.env.development
+.env.test
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store
+.git/
+.gitignore
+
+# Testing
+coverage/
+.nyc_output/
+junit.xml
+cypress/videos
+cypress/screenshots
+
+# OS files
+Thumbs.db
+.AppleDouble
+.LSOverride
+
+# Dependencies lock files (optional - keep for reproducibility)
+# package-lock.json
+# yarn.lock
